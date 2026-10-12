@@ -1,109 +1,157 @@
 # bank-lakehouse
 
-Хранилище для процессинга банковских карт на стеке, который чаще всего
-встречается в банковских вакансиях: Hadoop (HDFS, YARN), Hive, Spark на YARN
-(PySpark и Scala), Iceberg, Greenplum и dbt. Изменения из OLTP-базы забираются
-через CDC (Debezium), а не по водяному знаку, поэтому хранилище видит и
-удаления.
+[![ci](https://github.com/ikodxd67/bank-lakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/ikodxd67/bank-lakehouse/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+**English** · [Русский](README.ru.md)
+
+A card-processing data warehouse on the stack most common in banking job
+postings: Hadoop (HDFS, YARN), Hive, Spark on YARN (PySpark and Scala),
+Iceberg, Greenplum and dbt. Changes leave the OLTP database through CDC
+(Debezium) rather than a watermark, so the warehouse also sees deletes.
+
+> **About the data.** Everything is **generated** (`bank generate` plus a
+> simulator of inserts, updates and deletes): 200k clients, 260k cards and
+> **55.6M transactions** over 21 months. There is no real bank data here.
+
+## Key results
+
+- **Hourly cycle from CDC to reconciliation: 12.5 min → 6 min** after
+  switching the marts to incremental rebuilds of only the affected days and
+  months.
+- **Iceberg MERGE on 55.7M rows: 36.2 s → 7.1 s** by adding partition pruning
+  to the join condition.
+- **Skewed join** (a quarter of all transactions at one merchant): longest
+  task / median went from 9.2 to 1.7 with AQE or salting; broadcast cut the
+  application time by 25 %.
+- **Parallel load into Greenplum through PXF:** segments read Parquet from
+  HDFS directly, 55.6M rows in 200 s.
+- **CI runs on real engines:** Scala build, MERGE on real Iceberg in the
+  cluster image, DAGs in the Airflow image, dbt on real Greengage in two
+  passes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/hourly_cycle_dark.png">
+  <img alt="Hourly cycle per step: marts rebuilt in full vs incremental" src="docs/img/hourly_cycle_light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/before_after_dark.png">
+  <img alt="Iceberg MERGE, skewed join and broadcast join before and after" src="docs/img/before_after_light.png">
+</picture>
+
+Screenshots of the running stand (Airflow, YARN, Spark UI, HDFS, Greenplum) —
+[docs/screenshots.md](docs/screenshots.md). Two of them:
+
+| Airflow: hourly DAG runs | Spark UI: the skewed join stage |
+|---|---|
+| ![Airflow](docs/img/airflow_dag_runs.png) | ![Skewed stage](docs/img/spark_skew_stage.png) |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    SRC[(core<br/>PostgreSQL)] -->|Debezium| K[Kafka]
+    K -->|Spark| RAW[raw<br/>Hive, Parquet in HDFS]
+    SRC -.->|initial load:<br/>Spark JDBC| ODS
+    RAW --> ODS[ods<br/>Iceberg, MERGE by row version]
+    ODS --> SC[Spark on Scala:<br/>facts with FX rate on date]
+    SC -->|PXF| STG[Greenplum stg]
+    STG -->|dbt| STAR[star schema, SCD2] --> MART[marts]
 ```
-core (PostgreSQL) ──Debezium──> Kafka ──Spark──> raw (Hive, Parquet в HDFS)
-      │                                              │
-      └── начальная выгрузка: Spark JDBC ──> ods (Iceberg, MERGE по версии строки)
-                                                     │
-                                  Spark на Scala: факты с курсом на дату
-                                                     │
-                     Greenplum: PXF ──> stg ──dbt──> звезда (SCD2) ──> витрины
-```
 
-Оркестрация — Airflow 3: Spark уходит на YARN в режиме `cluster`.
+Orchestration is Airflow 3; Spark is submitted to YARN in `cluster` mode.
 
-Подробнее: [дизайн](docs/design.md) · [решения и компромиссы](docs/decisions.md) ·
-[замеры](docs/performance.md) · [runbook](docs/runbook.md) · [скриншоты стенда](docs/screenshots.md)
+More: [design](docs/design.md) · [decisions and trade-offs](docs/decisions.md) ·
+[measurements](docs/performance.md) · [runbook](docs/runbook.md) ·
+[screenshots](docs/screenshots.md) (docs are in Russian)
 
-## Что внутри
+## What's inside
 
 | | |
 |---|---|
-| **Источник** | PostgreSQL с процессингом карт: 200 тыс. клиентов, 260 тыс. карт, **55,6 млн операций** за 21 месяц. Авторизации подтверждаются через сутки, неподтверждённые удаляются через 7 дней. Симулятор даёт поток вставок, изменений и удалений |
-| **CDC** | Debezium 3.7 (`pgoutput`, `snapshot.mode=no_data`) → Kafka 4.2. История — параллельная JDBC-выгрузка Spark. Стык потока и выгрузки безопасен за счёт версии строки (`row_version`) |
-| **Hadoop** | HDFS и YARN 3.5 с двумя очередями (`etl`, `adhoc`), Hive Metastore 3.1, HiveServer2, Spark History Server |
-| **raw** | события CDC как есть в Hive-таблице Parquet с партициями `tbl/load_dt`; Structured Streaming с `availableNow` по расписанию; ежедневное сжатие мелких файлов |
-| **ods** | Iceberg (merge-on-read) в HDFS, каталог — Hive Metastore. MERGE применяет событие, только если его версия больше текущей; удаление — флаг. Отсечение партиций в MERGE: **36 с → 7 с** |
-| **Spark на Scala** | выгрузка фактов: пять соединений, курс на дату с переносом на выходные, выбор стратегии против перекоса (AQE, соль, broadcast); тесты на ScalaTest |
-| **Greenplum** | Greengage 7.5 (открытый форк Greenplum 7). Загрузка через **PXF**: сегменты читают Parquet из HDFS параллельно, 55,6 млн строк за 200 с |
-| **dbt** | dbt-postgres со своим макросом для Greenplum: `DISTRIBUTED BY`, колоночное хранение zstd, помесячные партиции. SCD2 по клиентам и картам по времени изменения в источнике, инкрементальный факт `delete+insert`, три инкрементальные витрины (пересчёт только затронутых дней и месяцев), тесты |
-| **Качество** | сверка источника с хранилищем по дням (`bank reconcile`), тесты dbt, проверка непрерывности SCD2, отсутствие персональных данных в Greenplum |
-| **Airflow 3** | почасовой цикл от CDC до сверки, ежедневное обслуживание (Iceberg, raw, VACUUM), ручная начальная загрузка. При повторе задачи Spark-приложение не отправляется заново |
-| **CI** | линтер и юнит-тесты, Scala (sbt), MERGE на настоящем Iceberg в образе кластера, DAG-и в образе Airflow, dbt на настоящем Greengage в два прохода |
+| **Source** | PostgreSQL with card processing. Authorizations are confirmed a day later; unconfirmed ones are deleted after 7 days. A simulator produces a stream of inserts, updates and deletes |
+| **CDC** | Debezium 3.7 (`pgoutput`, `snapshot.mode=no_data`) → Kafka 4.2. History comes from a parallel Spark JDBC export. The seam between stream and export is safe thanks to a row version (`row_version`) |
+| **Hadoop** | HDFS and YARN 3.5 with two queues (`etl`, `adhoc`), Hive Metastore 3.1, HiveServer2, Spark History Server |
+| **raw** | CDC events as is in a Parquet Hive table partitioned by `tbl/load_dt`; Structured Streaming with `availableNow` on a schedule; daily compaction of small files |
+| **ods** | Iceberg (merge-on-read) in HDFS, Hive Metastore as catalog. MERGE applies an event only if its version is newer than the current one; deletes become a flag |
+| **Spark on Scala** | fact export: five joins, FX rate on date with weekend carry-over, a choice of skew strategy (AQE, salting, broadcast); ScalaTest tests |
+| **Greenplum** | Greengage 7.5 (open fork of Greenplum 7). Load through **PXF**: segments read Parquet from HDFS in parallel |
+| **dbt** | dbt-postgres with a custom macro for Greenplum: `DISTRIBUTED BY`, columnar zstd storage, monthly partitions. SCD2 on clients and cards by source change time, incremental `delete+insert` fact, three incremental marts, tests |
+| **Quality** | per-day reconciliation of source vs warehouse (`bank reconcile`), dbt tests, an SCD2 continuity check, no personal data in Greenplum |
+| **Airflow 3** | hourly cycle from CDC to reconciliation, daily maintenance (Iceberg, raw, VACUUM), manual initial load. A retried task does not resubmit the Spark application |
 
-## Замеры
+## Measurements
 
-Подробности и выводы — в [performance.md](docs/performance.md).
+Details and conclusions — [performance.md](docs/performance.md).
 
 | | |
 |---|---|
-| Перекос соединения с ТСП (четверть операций у одного ТСП) | самая долгая задача / медиана: 9,2 без защиты, 1,7 с AQE или солью; broadcast: −25 % времени |
-| MERGE в Iceberg на 55,7 млн строк | 36,2 с → 7,1 с за счёт отсечения партиций |
-| Начальная выгрузка JDBC → Iceberg | 55,6 млн строк за 196 с |
-| HDFS → Greenplum через PXF | 55,6 млн строк за 200 с |
-| Почасовой цикл от CDC до сверки | 12,5 мин → 6 мин после перевода витрин на инкремент |
-| Ключ распределения факта в Greenplum | по ключу соединения −16–18 % на запросе; ключ с перекосом (60/40 по сегментам) +14–16 % |
+| Skewed join with merchants (a quarter of transactions at one merchant) | longest task / median: 9.2 unprotected, 1.7 with AQE or salting; broadcast −25 % time |
+| Iceberg MERGE on 55.7M rows | 36.2 s → 7.1 s with partition pruning |
+| Initial JDBC → Iceberg export | 55.6M rows in 196 s |
+| HDFS → Greenplum through PXF | 55.6M rows in 200 s |
+| Hourly cycle from CDC to reconciliation | 12.5 min → 6 min after incremental marts |
+| Greenplum fact distribution key | by the join key −16–18 % on the query; a skewed key (60/40 across segments) +14–16 % |
 
-## Запуск
+## Running it
 
-Нужен Docker с 8 ГБ памяти и **не меньше 40 ГБ свободного места** (источник
-занимает 12 ГБ, HDFS и Greenplum ещё около 10), Python 3.12.
+Docker with 8 GB of memory and **at least 40 GB of free disk** (the source
+takes 12 GB, HDFS and Greenplum about 10 more), Python 3.12.
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate      # Linux/macOS: source .venv/bin/activate
 pip install -e ".[dev,dbt]"
 cp .env.example .env
 
-docker compose up -d                                       # источник
-bank migrate && bank generate                              # история, ~6 минут
+docker compose up -d                                       # source
+bank migrate && bank generate                              # history, ~6 minutes
 docker compose --profile cdc --profile hadoop up -d        # Kafka, Debezium, HDFS, YARN, Metastore
-bank cdc-register                                          # слот репликации — до выгрузки!
+bank cdc-register                                          # replication slot — before the export!
 docker compose --profile gp --profile airflow up -d        # Greenplum, Airflow (http://localhost:8080)
 ```
 
-Дальше в Airflow: `bank_initial_load` один раз, потом включить `bank_hourly`.
-Как то же самое сделать руками и что делать, если что-то упало, — в
+Then in Airflow: run `bank_initial_load` once, then enable `bank_hourly`. The
+same steps by hand, and what to do when something fails, are in the
 [runbook](docs/runbook.md).
 
-Задача на Scala собирается так:
+The Scala job builds with:
 
 ```bash
-cd spark/scala && sbt package        # или в контейнере sbtscala/scala-sbt, см. runbook
+cd spark/scala && sbt package        # or in the sbtscala/scala-sbt container, see runbook
 ```
 
-Тесты:
+Tests:
 
 ```bash
-pytest -m "not integration" --ignore=tests/spark    # юнит-тесты
+pytest -m "not integration" --ignore=tests/spark    # unit tests
 ```
 
-Spark-тесты, тесты DAG-ов и dbt на Greengage запускаются в контейнерах — команды
-в [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Spark tests, DAG tests and dbt on Greengage run in containers — commands are
+in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-## Структура
+## Layout
 
 ```
-sql/source/        схема источника и генератор истории (SQL)
-src/bank_lakehouse генератор, симулятор, коннектор, загрузчик в Greenplum, сверка
+sql/source/        source schema and history generator (SQL)
+src/bank_lakehouse generator, simulator, connector, Greenplum loader, reconciliation
 spark/pyspark/     cdc_to_raw, raw_to_ods, initial_load, export_dims, maintenance
-spark/scala/       выгрузка фактов на Scala (sbt, ScalaTest)
-dbt/               звезда и витрины в Greenplum, макрос для Greenplum
-dags/              DAG-и Airflow
-docker/            образы: Hadoop+Spark, Hive, Kafka Connect, Airflow; конфиги
-scripts/           сброс стенда, замеры
-tests/             юнит, Spark (Iceberg), DAG-и, dbt на Greengage
+spark/scala/       fact export in Scala (sbt, ScalaTest)
+dbt/               star schema and marts in Greenplum, Greenplum macro
+dags/              Airflow DAGs
+docker/            images: Hadoop+Spark, Hive, Kafka Connect, Airflow; configs
+scripts/           stand reset, benchmarks
+tests/             unit, Spark (Iceberg), DAGs, dbt on Greengage
 ```
 
-## Чего здесь нет
+## What is not here
 
-Кластер одномашинный: одна DataNode с репликацией 1, одна NodeManager, Greenplum
-с двумя сегментами без зеркал. Нет Kerberos и Ranger — права в HDFS выключены.
-Нет Schema Registry: события в JSON, схема задана в коде. HiveServer2 3.1 не
-читает Iceberg-таблицы ods (их читает Spark), причины — в
-[decisions.md](docs/decisions.md).
+The cluster is a single machine: one DataNode with replication 1, one
+NodeManager, Greenplum with two segments and no mirrors. No Kerberos or
+Ranger — HDFS permissions are off. No Schema Registry: events are JSON, the
+schema lives in code. HiveServer2 3.1 cannot read the Iceberg tables in ods
+(Spark reads them); reasons are in [decisions.md](docs/decisions.md).
+
+## License
+
+[MIT](LICENSE)
