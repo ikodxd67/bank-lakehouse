@@ -58,3 +58,27 @@
       {{ gp_distribution_clause() }};
   {%- endif %}
 {%- endmacro %}
+
+{# Добавляет помесячные партиции вперёд: границы из partition_by_range действуют только
+   при создании таблицы, дальше новые месяцы молча падали бы в default-партицию.
+   При default-партиции ADD PARTITION запрещён, новый месяц от неё отрезает SPLIT. #}
+{% macro gp_extend_month_partitions(relation, months_ahead=3) -%}
+  do $$
+  declare
+    d date;
+  begin
+    select max((regexp_match(pg_get_expr(c.relpartbound, c.oid), 'TO \(''([0-9-]+)''\)'))[1]::date) into d
+    from pg_inherits i join pg_class c on c.oid = i.inhrelid
+    where i.inhparent = '{{ relation }}'::regclass;
+    if d is null then
+      raise exception 'не нашёл границы партиций у {{ relation }}';
+    end if;
+    while d <= current_date + interval '{{ months_ahead }} months' loop
+      execute format(
+        'alter table {{ relation }} split default partition start (date %L) inclusive '
+        'end (date %L) exclusive into (partition %I, default partition)',
+        d, (d + interval '1 month')::date, 'm' || to_char(d, 'YYYYMM'));
+      d := d + interval '1 month';
+    end loop;
+  end $$
+{%- endmacro %}
